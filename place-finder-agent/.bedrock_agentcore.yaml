@@ -1,0 +1,18 @@
+default_agent: place_finder_agent
+is_agentcore_create_with_iac: true
+agents:
+  place_finder_agent:
+    name: place_finder_agent
+    entrypoint: agentcore
+    deployment_type: container
+    source_path: /
+    aws:
+      account: ""
+      region: us-east-2
+    bedrock_agentcore:
+      agent_id: ""
+      agent_arn: ""
+      agent_endpoint_id: DEFAULT
+      agent_session_id: null
+    environment: {}
+    is_generated_by_agentcore_create: true

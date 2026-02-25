@@ -1,0 +1,679 @@
+name: Deploy PlaceFinder
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy_components:
+        description: "Components to deploy"
+        type: choice
+        options:
+          - all
+          - infra-only
+          - mcp
+          - agent
+          - ui
+        default: all
+      image_tag:
+        description: "Docker image tag (defaults to short SHA)"
+        required: false
+        type: string
+      google_api_key:
+        description: "Google Places API key (populates Secrets Manager)"
+        required: false
+        type: string
+      openrouteservice_api_key:
+        description: "OpenRouteService API key (populates Secrets Manager)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-2
+  APP_NAME: placeFinder
+
+# =============================================================================
+# Job 1: Detect which components changed
+# =============================================================================
+jobs:
+  detect-changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    outputs:
+      deploy_mcp: ${{ steps.resolve.outputs.deploy_mcp }}
+      deploy_agent: ${{ steps.resolve.outputs.deploy_agent }}
+      deploy_ui: ${{ steps.resolve.outputs.deploy_ui }}
+      deploy_infra: ${{ steps.resolve.outputs.deploy_infra }}
+      any_deploy: ${{ steps.resolve.outputs.any_deploy }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Detect path changes
+        uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            mcp:
+              - 'place-finder-mcp/**'
+            agent:
+              - 'place-finder-agent/**'
+            ui:
+              - 'place-finder-ui/**'
+            infra:
+              - 'place-finder-infra/**'
+
+      - name: Resolve deployment targets
+        id: resolve
+        run: |
+          EVENT="${{ github.event_name }}"
+          INPUT="${{ inputs.deploy_components }}"
+
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            case "$INPUT" in
+              all)
+                echo "deploy_mcp=true"   >> "$GITHUB_OUTPUT"
+                echo "deploy_agent=true"  >> "$GITHUB_OUTPUT"
+                echo "deploy_ui=true"     >> "$GITHUB_OUTPUT"
+                echo "deploy_infra=true"  >> "$GITHUB_OUTPUT"
+                echo "any_deploy=true"    >> "$GITHUB_OUTPUT"
+                ;;
+              infra-only)
+                echo "deploy_mcp=false"   >> "$GITHUB_OUTPUT"
+                echo "deploy_agent=false"  >> "$GITHUB_OUTPUT"
+                echo "deploy_ui=false"     >> "$GITHUB_OUTPUT"
+                echo "deploy_infra=true"   >> "$GITHUB_OUTPUT"
+                echo "any_deploy=true"     >> "$GITHUB_OUTPUT"
+                ;;
+              mcp)
+                echo "deploy_mcp=true"    >> "$GITHUB_OUTPUT"
+                echo "deploy_agent=false"  >> "$GITHUB_OUTPUT"
+                echo "deploy_ui=false"     >> "$GITHUB_OUTPUT"
+                echo "deploy_infra=false"  >> "$GITHUB_OUTPUT"
+                echo "any_deploy=true"     >> "$GITHUB_OUTPUT"
+                ;;
+              agent)
+                echo "deploy_mcp=false"   >> "$GITHUB_OUTPUT"
+                echo "deploy_agent=true"   >> "$GITHUB_OUTPUT"
+                echo "deploy_ui=false"     >> "$GITHUB_OUTPUT"
+                echo "deploy_infra=false"  >> "$GITHUB_OUTPUT"
+                echo "any_deploy=true"     >> "$GITHUB_OUTPUT"
+                ;;
+              ui)
+                echo "deploy_mcp=false"   >> "$GITHUB_OUTPUT"
+                echo "deploy_agent=false"  >> "$GITHUB_OUTPUT"
+                echo "deploy_ui=true"      >> "$GITHUB_OUTPUT"
+                echo "deploy_infra=false"  >> "$GITHUB_OUTPUT"
+                echo "any_deploy=true"     >> "$GITHUB_OUTPUT"
+                ;;
+            esac
+          else
+            # Push event: use path filter results
+            MCP="${{ steps.filter.outputs.mcp }}"
+            AGENT="${{ steps.filter.outputs.agent }}"
+            UI="${{ steps.filter.outputs.ui }}"
+            INFRA="${{ steps.filter.outputs.infra }}"
+
+            echo "deploy_mcp=${MCP}"       >> "$GITHUB_OUTPUT"
+            echo "deploy_agent=${AGENT}"   >> "$GITHUB_OUTPUT"
+            echo "deploy_ui=${UI}"         >> "$GITHUB_OUTPUT"
+            echo "deploy_infra=${INFRA}"   >> "$GITHUB_OUTPUT"
+
+            if [ "$MCP" = "true" ] || [ "$AGENT" = "true" ] || [ "$UI" = "true" ] || [ "$INFRA" = "true" ]; then
+              echo "any_deploy=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "any_deploy=false" >> "$GITHUB_OUTPUT"
+              echo "No deployment-relevant changes detected — skipping."
+            fi
+          fi
+
+      - name: Summary
+        run: |
+          echo "### Deployment Targets" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Component | Deploy |"  >> "$GITHUB_STEP_SUMMARY"
+          echo "|-----------|--------|"  >> "$GITHUB_STEP_SUMMARY"
+          echo "| MCP       | \`${{ steps.resolve.outputs.deploy_mcp }}\` |"   >> "$GITHUB_STEP_SUMMARY"
+          echo "| Agent     | \`${{ steps.resolve.outputs.deploy_agent }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| UI        | \`${{ steps.resolve.outputs.deploy_ui }}\` |"    >> "$GITHUB_STEP_SUMMARY"
+          echo "| Infra     | \`${{ steps.resolve.outputs.deploy_infra }}\` |" >> "$GITHUB_STEP_SUMMARY"
+
+  # =============================================================================
+  # Job 2: Ensure ECR repositories exist
+  # =============================================================================
+  deploy-ecr:
+    name: Ensure ECR Repositories
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: detect-changes
+    if: needs.detect-changes.outputs.any_deploy == 'true'
+    defaults:
+      run:
+        working-directory: place-finder-infra
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: place-finder-infra/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Clean up orphaned ECR repos not tracked by CloudFormation
+        run: |
+          # ECR repos use removalPolicy=RETAIN. After a stack destroy, the
+          # repos survive in AWS but CloudFormation no longer knows about them.
+          # CDK deploy will fail trying to create repos that already exist.
+          #
+          # Check: does the EcrStack own these repos right now?
+          # If not (stack gone / rollback / never deployed), delete any
+          # orphaned repos so CDK can recreate them cleanly.
+
+          STACK_STATUS=$(aws cloudformation describe-stacks \
+            --stack-name "${APP_NAME}-EcrStack" \
+            --query "Stacks[0].StackStatus" \
+            --output text 2>/dev/null || echo "GONE")
+
+          echo "EcrStack status: ${STACK_STATUS}"
+
+          # If the stack is in a healthy state (CREATE_COMPLETE, UPDATE_COMPLETE),
+          # it already owns the repos — nothing to do.
+          if [ "$STACK_STATUS" = "CREATE_COMPLETE" ] || [ "$STACK_STATUS" = "UPDATE_COMPLETE" ]; then
+            echo "EcrStack is healthy — repos are managed by CloudFormation, skipping cleanup."
+            exit 0
+          fi
+
+          # For any other state (GONE, DELETE_COMPLETE, ROLLBACK_COMPLETE,
+          # CREATE_FAILED, etc.), check for orphaned repos and remove them.
+          echo "EcrStack is not in a healthy state — checking for orphaned ECR repos..."
+          for REPO in placefinder-mcp placefinder-agent placefinder-ui; do
+            if aws ecr describe-repositories --repository-names "$REPO" > /dev/null 2>&1; then
+              echo "Found orphaned repo: ${REPO} — deleting so CDK can recreate it..."
+              aws ecr delete-repository --repository-name "$REPO" --force
+            else
+              echo "Repo ${REPO} does not exist — OK"
+            fi
+          done
+
+      - name: Deploy EcrStack
+        run: |
+          npx cdk deploy "${APP_NAME}-EcrStack" \
+            --exclusively \
+            --require-approval never
+
+  # =============================================================================
+  # Job 2b: Seed API key secrets (before CDK stacks that reference them)
+  # =============================================================================
+  configure-secrets:
+    name: Configure API Key Secrets
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: detect-changes
+    if: |
+      github.event_name == 'workflow_dispatch' &&
+      (inputs.google_api_key != '' || inputs.openrouteservice_api_key != '')
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set Google Places API key
+        if: inputs.google_api_key != ''
+        run: |
+          # Create or update the secret. On first deploy the CDK stack has
+          # not yet run, so the secret may not exist — create it if needed.
+          if aws secretsmanager describe-secret \
+               --secret-id "${{ env.APP_NAME }}/google-api-key" \
+               --region "${{ env.AWS_REGION }}" > /dev/null 2>&1; then
+            aws secretsmanager put-secret-value \
+              --secret-id "${{ env.APP_NAME }}/google-api-key" \
+              --secret-string '{"api_key":"${{ inputs.google_api_key }}"}'
+          else
+            aws secretsmanager create-secret \
+              --name "${{ env.APP_NAME }}/google-api-key" \
+              --description "Google API key for Places & Weather APIs." \
+              --secret-string '{"api_key":"${{ inputs.google_api_key }}"}'
+          fi
+          echo "Google Places API key configured"
+
+      - name: Set OpenRouteService API key
+        if: inputs.openrouteservice_api_key != ''
+        run: |
+          if aws secretsmanager describe-secret \
+               --secret-id "${{ env.APP_NAME }}/openrouteservice-api-key" \
+               --region "${{ env.AWS_REGION }}" > /dev/null 2>&1; then
+            aws secretsmanager put-secret-value \
+              --secret-id "${{ env.APP_NAME }}/openrouteservice-api-key" \
+              --secret-string '{"api_key":"${{ inputs.openrouteservice_api_key }}"}'
+          else
+            aws secretsmanager create-secret \
+              --name "${{ env.APP_NAME }}/openrouteservice-api-key" \
+              --description "OpenRouteService API key for routing & geocoding." \
+              --secret-string '{"api_key":"${{ inputs.openrouteservice_api_key }}"}'
+          fi
+          echo "OpenRouteService API key configured"
+
+  # =============================================================================
+  # Job 3a: Build MCP image
+  # =============================================================================
+  build-mcp:
+    name: Build MCP Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [detect-changes, deploy-ecr]
+    if: needs.detect-changes.outputs.deploy_mcp == 'true'
+    outputs:
+      image_uri: ${{ steps.build.outputs.image_uri }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up QEMU (for ARM64 cross-build)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Set image tag
+        id: tag
+        run: |
+          if [ -n "${{ inputs.image_tag }}" ]; then
+            echo "tag=${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build, tag, and push
+        id: build
+        working-directory: place-finder-mcp
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          IMAGE_URI="${REGISTRY}/placefinder-mcp:${IMAGE_TAG}"
+          docker buildx build \
+            --platform linux/arm64 \
+            -t "${IMAGE_URI}" \
+            -t "${REGISTRY}/placefinder-mcp:latest" \
+            --push \
+            .
+          echo "image_uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+          echo "Pushed: ${IMAGE_URI}"
+
+  # =============================================================================
+  # Job 3b: Build Agent image
+  # =============================================================================
+  build-agent:
+    name: Build Agent Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [detect-changes, deploy-ecr]
+    if: needs.detect-changes.outputs.deploy_agent == 'true'
+    outputs:
+      image_uri: ${{ steps.build.outputs.image_uri }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up QEMU (for ARM64 cross-build)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Set image tag
+        id: tag
+        run: |
+          if [ -n "${{ inputs.image_tag }}" ]; then
+            echo "tag=${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build, tag, and push
+        id: build
+        working-directory: place-finder-agent
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          IMAGE_URI="${REGISTRY}/placefinder-agent:${IMAGE_TAG}"
+          docker buildx build \
+            --platform linux/arm64 \
+            -t "${IMAGE_URI}" \
+            -t "${REGISTRY}/placefinder-agent:latest" \
+            --push \
+            .
+          echo "image_uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+          echo "Pushed: ${IMAGE_URI}"
+
+  # =============================================================================
+  # Job 3c: Build UI image
+  # =============================================================================
+  build-ui:
+    name: Build UI Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [detect-changes, deploy-ecr]
+    if: needs.detect-changes.outputs.deploy_ui == 'true'
+    outputs:
+      image_uri: ${{ steps.build.outputs.image_uri }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Set image tag
+        id: tag
+        run: |
+          if [ -n "${{ inputs.image_tag }}" ]; then
+            echo "tag=${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build, tag, and push
+        id: build
+        working-directory: place-finder-ui
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          IMAGE_URI="${REGISTRY}/placefinder-ui:${IMAGE_TAG}"
+          docker buildx build \
+            --platform linux/amd64 \
+            -t "${IMAGE_URI}" \
+            -t "${REGISTRY}/placefinder-ui:latest" \
+            --push \
+            .
+          echo "image_uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+          echo "Pushed: ${IMAGE_URI}"
+
+  # =============================================================================
+  # Job 4: Deploy CDK stacks in dependency order
+  # =============================================================================
+  deploy-stacks:
+    name: Deploy CDK Stacks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [detect-changes, deploy-ecr, configure-secrets, build-mcp, build-agent, build-ui]
+    # Run even when build / configure-secrets jobs were skipped (component not changed)
+    if: |
+      always() &&
+      needs.deploy-ecr.result != 'failure' &&
+      needs.configure-secrets.result != 'failure' &&
+      needs.build-mcp.result != 'failure' &&
+      needs.build-agent.result != 'failure' &&
+      needs.build-ui.result != 'failure' &&
+      needs.detect-changes.outputs.any_deploy == 'true'
+    defaults:
+      run:
+        working-directory: place-finder-infra
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: place-finder-infra/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolve image URIs
+        id: images
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          REGION="${{ env.AWS_REGION }}"
+
+          # MCP — use build output or fall back to :latest
+          MCP_URI="${{ needs.build-mcp.outputs.image_uri }}"
+          if [ -z "$MCP_URI" ]; then
+            MCP_URI="${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com/placefinder-mcp:latest"
+          fi
+          echo "mcp_uri=${MCP_URI}" >> "$GITHUB_OUTPUT"
+
+          # Agent
+          AGENT_URI="${{ needs.build-agent.outputs.image_uri }}"
+          if [ -z "$AGENT_URI" ]; then
+            AGENT_URI="${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com/placefinder-agent:latest"
+          fi
+          echo "agent_uri=${AGENT_URI}" >> "$GITHUB_OUTPUT"
+
+          # UI
+          UI_URI="${{ needs.build-ui.outputs.image_uri }}"
+          if [ -z "$UI_URI" ]; then
+            UI_URI="${ACCOUNT_ID}.dkr.ecr.${REGION}.amazonaws.com/placefinder-ui:latest"
+          fi
+          echo "ui_uri=${UI_URI}" >> "$GITHUB_OUTPUT"
+
+          echo "MCP image:   ${MCP_URI}"
+          echo "Agent image: ${AGENT_URI}"
+          echo "UI image:    ${UI_URI}"
+
+      # --- Clean up orphaned Secrets Manager secrets ---
+      # After a stack destroy, secrets enter a 7-30 day recovery window.
+      # CDK will fail to CREATE a new secret with the same name.
+      # Force-delete any orphaned secrets so CDK can recreate them cleanly.
+      - name: Clean up orphaned Secrets Manager secrets
+        if: needs.detect-changes.outputs.deploy_mcp == 'true' || needs.detect-changes.outputs.deploy_infra == 'true'
+        run: |
+          STACK_STATUS=$(aws cloudformation describe-stacks \
+            --stack-name "${APP_NAME}-AgentCoreStack" \
+            --query "Stacks[0].StackStatus" \
+            --output text 2>/dev/null || echo "GONE")
+
+          echo "AgentCoreStack status: ${STACK_STATUS}"
+
+          # If the stack is healthy it owns the secrets — nothing to do.
+          if [ "$STACK_STATUS" = "CREATE_COMPLETE" ] || [ "$STACK_STATUS" = "UPDATE_COMPLETE" ]; then
+            echo "AgentCoreStack is healthy — secrets are managed by CloudFormation, skipping cleanup."
+            exit 0
+          fi
+
+          echo "AgentCoreStack is not healthy (${STACK_STATUS}) — checking for orphaned secrets..."
+
+          # Delete the rolled-back stack so CDK can create a fresh one
+          if [ "$STACK_STATUS" = "ROLLBACK_COMPLETE" ] || [ "$STACK_STATUS" = "ROLLBACK_FAILED" ]; then
+            echo "Deleting rolled-back stack..."
+            aws cloudformation delete-stack --stack-name "${APP_NAME}-AgentCoreStack"
+            aws cloudformation wait stack-delete-complete --stack-name "${APP_NAME}-AgentCoreStack" || true
+          fi
+
+          for SECRET in "${APP_NAME}/google-api-key" "${APP_NAME}/openrouteservice-api-key"; do
+            if aws secretsmanager describe-secret --secret-id "$SECRET" > /dev/null 2>&1; then
+              echo "Found orphaned secret: ${SECRET} — force-deleting..."
+              aws secretsmanager delete-secret \
+                --secret-id "$SECRET" \
+                --force-delete-without-recovery || true
+            else
+              echo "Secret ${SECRET} does not exist — OK"
+            fi
+          done
+
+      # --- Deploy stacks in dependency order, each conditional ---
+
+      - name: Deploy AgentCoreStack
+        if: needs.detect-changes.outputs.deploy_mcp == 'true' || needs.detect-changes.outputs.deploy_infra == 'true'
+        run: |
+          echo "Deploying AgentCoreStack with MCP image: ${{ steps.images.outputs.mcp_uri }}"
+          npx cdk deploy "${APP_NAME}-AgentCoreStack" \
+            --exclusively \
+            --require-approval never \
+            -c "imageUri=${{ steps.images.outputs.mcp_uri }}"
+
+      - name: Deploy GatewayStack
+        if: needs.detect-changes.outputs.deploy_mcp == 'true' || needs.detect-changes.outputs.deploy_infra == 'true'
+        run: |
+          echo "Deploying GatewayStack..."
+          npx cdk deploy "${APP_NAME}-GatewayStack" \
+            --exclusively \
+            --require-approval never \
+            -c "imageUri=${{ steps.images.outputs.mcp_uri }}"
+
+      - name: Deploy AgentStack
+        if: needs.detect-changes.outputs.deploy_agent == 'true' || needs.detect-changes.outputs.deploy_infra == 'true'
+        run: |
+          echo "Deploying AgentStack with image: ${{ steps.images.outputs.agent_uri }}"
+          npx cdk deploy "${APP_NAME}-AgentStack" \
+            --exclusively \
+            --require-approval never \
+            -c "imageUri=${{ steps.images.outputs.mcp_uri }}" \
+            -c "agentImageUri=${{ steps.images.outputs.agent_uri }}"
+
+      - name: Deploy UiStack
+        if: needs.detect-changes.outputs.deploy_ui == 'true' || needs.detect-changes.outputs.deploy_infra == 'true'
+        run: |
+          echo "Deploying UiStack with image: ${{ steps.images.outputs.ui_uri }}"
+          npx cdk deploy "${APP_NAME}-UiStack" \
+            --exclusively \
+            --require-approval never \
+            -c "imageUri=${{ steps.images.outputs.mcp_uri }}" \
+            -c "agentImageUri=${{ steps.images.outputs.agent_uri }}" \
+            -c "uiImageUri=${{ steps.images.outputs.ui_uri }}"
+
+      - name: Print stack outputs
+        if: always()
+        run: |
+          for STACK in AgentCoreStack GatewayStack AgentStack UiStack; do
+            echo "--- ${APP_NAME}-${STACK} ---"
+            aws cloudformation describe-stacks \
+              --stack-name "${APP_NAME}-${STACK}" \
+              --query "Stacks[0].Outputs[*].[OutputKey,OutputValue]" \
+              --output table 2>/dev/null || echo "Stack not found or not deployed"
+            echo ""
+          done
+
+  # =============================================================================
+  # Job 5: Sync Gateway Target (after MCP or infra changes)
+  # =============================================================================
+  sync-gateway:
+    name: Sync Gateway Target
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [detect-changes, deploy-stacks]
+    if: |
+      always() &&
+      needs.deploy-stacks.result == 'success' &&
+      (needs.detect-changes.outputs.deploy_mcp == 'true' || needs.detect-changes.outputs.deploy_infra == 'true')
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Sync gateway target to pick up new tools
+        run: |
+          # Fetch Gateway IDs from CloudFormation outputs (set by GatewayStack)
+          GATEWAY_ID=$(aws cloudformation describe-stacks \
+            --stack-name "${APP_NAME}-GatewayStack" \
+            --query "Stacks[0].Outputs[?OutputKey=='GatewayId'].OutputValue" \
+            --output text --region "$AWS_REGION")
+
+          GATEWAY_TARGET_ID=$(aws cloudformation describe-stacks \
+            --stack-name "${APP_NAME}-GatewayStack" \
+            --query "Stacks[0].Outputs[?OutputKey=='GatewayTargetId'].OutputValue" \
+            --output text --region "$AWS_REGION")
+
+          echo "Gateway ID: ${GATEWAY_ID}"
+          echo "Gateway Target ID: ${GATEWAY_TARGET_ID}"
+
+          if [ -z "$GATEWAY_ID" ] || [ -z "$GATEWAY_TARGET_ID" ]; then
+            echo "::error::Could not resolve Gateway IDs from ${APP_NAME}-GatewayStack outputs. Has the GatewayStack been deployed?"
+            exit 1
+          fi
+
+          TARGET=$(aws bedrock-agentcore-control get-gateway-target \
+            --gateway-identifier "$GATEWAY_ID" \
+            --target-id "$GATEWAY_TARGET_ID" \
+            --region "$AWS_REGION" --output json)
+
+          aws bedrock-agentcore-control update-gateway-target \
+            --gateway-identifier "$GATEWAY_ID" \
+            --target-id "$GATEWAY_TARGET_ID" \
+            --name "${APP_NAME}-McpTarget" \
+            --target-configuration "$(jq -c .targetConfiguration <<< "$TARGET")" \
+            --credential-provider-configurations "$(jq -c .credentialProviderConfigurations <<< "$TARGET")" \
+            --region "$AWS_REGION" --no-cli-pager
+
+          echo "Gateway target synced successfully"
